@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from forge._shared.accel import chromium_gpu_args  # noqa: E402
 from forge.stage4_review.render_bridge import (  # noqa: E402
     find_capture,
     manifest_path,
@@ -31,7 +32,14 @@ from forge.stage4_review.render_bridge import (  # noqa: E402
 )
 
 
-def capture(manifest_path_value: Path, capture_ids: list[str], headed: bool, timeout_ms: int, mode: str) -> dict:
+def capture(
+    manifest_path_value: Path,
+    capture_ids: list[str],
+    headed: bool,
+    timeout_ms: int,
+    mode: str,
+    no_gpu: bool = False,
+) -> dict:
     try:
         from playwright.sync_api import Error as PlaywrightError  # type: ignore[import-not-found]
         from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
@@ -63,8 +71,15 @@ def capture(manifest_path_value: Path, capture_ids: list[str], headed: bool, tim
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=not headed)
-            browser_info = {"adapter": "playwright", "browser": "chromium", "headless": not headed}
+            gpu_args = chromium_gpu_args(force_cpu=no_gpu)
+            browser = playwright.chromium.launch(headless=not headed, args=gpu_args)
+            browser_info = {
+                "adapter": "playwright",
+                "browser": "chromium",
+                "headless": not headed,
+                "gpuAccelerated": bool(gpu_args),
+                "gpuArgs": gpu_args,
+            }
             context = browser.new_context(
                 viewport={"width": int(viewport[0]), "height": int(viewport[1])},
                 device_scale_factor=dpr,
@@ -235,9 +250,17 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--timeout-ms", type=int, default=30000)
     parser.add_argument("--mode", choices=("procedural", "reference"), default="procedural")
+    parser.add_argument("--no-gpu", action="store_true", help="disable hardware GPU WebGL flags")
     args = parser.parse_args(argv)
     try:
-        result = capture(args.manifest.expanduser().resolve(), args.capture_id, args.headed, args.timeout_ms, args.mode)
+        result = capture(
+            args.manifest.expanduser().resolve(),
+            args.capture_id,
+            args.headed,
+            args.timeout_ms,
+            args.mode,
+            no_gpu=args.no_gpu,
+        )
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if not result["consoleErrors"] else 1
     except Exception as exc:

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_shared"))
+from accel import delight_pixels_fast  # noqa: E402
 from jpeg import UnsupportedJpeg, decode_jpeg, is_jpeg  # noqa: E402
 
 
@@ -230,6 +231,10 @@ def delight(
     strength: float,
     blur_radius: int,
 ) -> tuple[bytes, dict[str, Any]]:
+    fast = delight_pixels_fast(width, height, pixels, strength, blur_radius)
+    if fast is not None:
+        return fast
+
     lumas = [srgb_luma(pixel[:3]) for pixel in pixels]
     target = percentile(lumas, 0.5, 0.5)
     low_frequency = blur_scalar(lumas, width, height, blur_radius)
