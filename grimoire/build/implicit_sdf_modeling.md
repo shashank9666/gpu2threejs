@@ -1,17 +1,12 @@
 # Implicit SDF Modeling
 
-This is WS1. It gives the generator a code-side implicit surface path for shapes
-that need one welded organic body instead of a stack of separate primitives.
+This is the AI-directed sculpt path for a welded organic surface instead of a stack of separate
+primitives. Use it for blended limbs, soft transitions, and localized edits. The user UI remains
+preview/export only; the AI authors deterministic operations in the sculpt spec.
 
-Use it when the reference calls for smooth unions, blended limbs, soft transitions,
-or another form that breaks down if you keep stacking boxes and capsules.
+## Spec and feature scale
 
-## What the spec carries
-
-The spec uses `component.topologyClass: "implicit"` together with
-`geometryDescriptor.sdf`.
-
-The descriptor is limited to these primitive types:
+The spec uses `component.topologyClass: "implicit"` together with `geometryDescriptor.sdf`:
 
 ```json
 {
@@ -22,59 +17,120 @@ The descriptor is limited to these primitive types:
   "operations": [
     { "type": "smooth-union", "left": "torso", "right": "head", "radius": 0.12, "id": "body" }
   ],
+  "strokes": [
+    { "type": "clay", "position": [0, 0.2, 0], "radius": 0.3, "strength": 0.08, "symmetry": "x" },
+    { "type": "smooth", "position": [0, 0.2, 0], "radius": 0.18, "strength": 0.25 },
+    { "type": "flatten", "position": [0, -0.2, 0], "normal": [0, 1, 0], "radius": 0.2, "strength": 0.35 },
+    { "type": "mask", "position": [0, 0.6, 0], "radius": 0.2, "strength": 0.9 }
+  ],
   "resolution": 64,
+  "minFeatureSize": 0.035,
   "bounds": { "min": [-1.2, -1.6, -1.2], "max": [1.2, 1.6, 1.2] }
 }
 ```
 
-Supported primitives are `sphere`, `capsule`, `box`, `cone`, and `ellipsoid`.
-Supported operations are `smooth-union`, `subtract`, and `intersect`.
+Supported primitives are `sphere`, `capsule`, `box`, `cone`, and `ellipsoid`. Supported field
+operations are `smooth-union`, `subtract`, and `intersect`.
 
-## Sculpt strokes
+`minFeatureSize` is optional. With explicit bounds, it asks for roughly two sampling cells across
+the smallest feature. The generator chooses a per-component resolution, then clamps it to the
+absolute limit and `performanceBudget` tessellation tier. Generated geometry records requested
+and actual resolution plus whether a budget limited detail. This is per-component adaptive
+resolution, not a locally adaptive octree mesh. Put a small high-detail form in its own SDF
+component when it needs a finer grid than the body.
 
-An optional ordered `strokes` array adds localized, reproducible brush edits to the composed field:
+## AI-authored brush set
 
-```json
-"strokes": [
-  { "type": "draw", "position": [0.0, 0.42, 0.0], "radius": 0.22, "strength": 0.08 },
-  { "type": "carve", "position": [0.1, 0.2, 0.0], "radius": 0.1, "strength": 0.05 }
-]
-```
+The AI places an ordered list of brush dabs in component-local coordinates. Several adjacent dabs
+describe a longer stroke. Field brushes change the implicit surface before polygonization; mesh
+brushes operate on connected surface vertices afterward.
 
-`draw` pushes the surface outward and `carve` pushes it inward with a smooth Gaussian falloff.
-Strokes are evaluated in component-local coordinates before polygonization. Radius
-and strength use the same units as the SDF; strength is capped at twice the brush radius. Up to 256
-strokes are accepted. Use `draw` for Blender-style draw/inflate edits and `carve` for crease-like
-cuts; these are geometric edits, not texture detail.
+| Brush | Effect | Strength units |
+| --- | --- | --- |
+| `draw` | Build up the surface | SDF distance |
+| `inflate` | Tighter local build-up | SDF distance |
+| `clay` | Broad clay-like build-up | SDF distance |
+| `carve` | Smooth inward cut | SDF distance |
+| `crease` | Narrow groove | SDF distance |
+| `smooth` | Relax local vertices toward their neighbors | 0–1 blend |
+| `flatten` | Move the local surface toward a plane through `position` | 0–1 blend; requires `normal` |
+| `pinch` | Pull nearby vertices toward the dab center | 0–1 blend |
+| `grab` | Translate nearby vertices by `offset` | 0–1 blend; requires `offset` |
+| `mask` | Protect a region from later dabs in the same list | 0–1 protection |
 
-## Limits
+All dabs accept `falloff: "smooth" | "linear"` and optional `symmetry: "x" | "y" | "z"`.
+Symmetry mirrors across that component-local axis through the origin. Field-brush radius and
+strength use model units; mesh-brush strength is normalized to 0–1. Flatten normals and grab offsets
+must be nonzero vectors. A mask affects only later operations and does not alter the rendered
+surface by itself.
 
-- `primitives` must be non-empty and stay at or below 64 entries.
-- `operations` is optional, but when present it stays at or below 128 entries.
-- `strokes` is optional, but when present it stays at or below 256 entries.
-- `resolution` must stay between 4 and 128. Higher values preserve smaller silhouette features,
-  at a cubic sampling cost; use the smallest grid that resolves the target detail.
-- Optional bounds, when present, must have ordered `min` and `max` vectors.
+## AI sculpting sequence
 
-## Generator behavior
+1. Fit the blockout to the reference silhouette, landmarks, and any additional views. Keep
+   uncertain or hidden regions identified as inferred.
+2. Add large forms with SDF primitives and smooth unions. Use symmetry only where the reference
+   supports it.
+3. Use `draw`/`clay`/`inflate` for volume; `carve`/`crease` for grooves; `grab` for silhouette
+   movement; `flatten` for planes; `pinch` for narrow transitions; and `smooth` to remove local
+   surface noise.
+4. Place `mask` dabs before operations that must preserve facial features, garment seams, or other
+   identity-defining regions.
+5. Set `minFeatureSize` from the smallest important visible form and review the reported actual
+   resolution. If the tier cap limits it, raise the component budget or split fine geometry into a
+   separate component rather than silently claiming the feature was resolved.
+6. Remesh organic blends through the SDF surface-net polygonizer. Use subdivision for supported
+   polygonal components and decimation only after the silhouette and sharp boundaries are reviewed.
+7. Compare front/side/back renders against available image evidence, then run the existing joint
+   deformation and material checks for characters and textured surfaces.
 
-The generator samples the SDF, polygonizes it, and derives normals from the field gradient.
-The output is still procedural code, not an imported mesh. `performanceBudget.targetTriangles`
-can lower the sampling grid to its tier ceiling (24 / 40 / 64), so high-resolution fields remain
-opt-in for hero meshes without a restrictive triangle budget.
+## Limits and interactions
 
-The emitted geometry keeps the default pipeline unchanged when no SDF block is
-present. Subdivision is not available on the emitted `implicit sdf` path.
+- `primitives`: 1–64; `operations`: up to 128; `strokes`: up to 256.
+- `resolution`: 4–128. Sampling cost grows cubically; prefer the smallest grid that keeps important
+  forms visible under the active triangle budget.
+- `minFeatureSize`, when used, must be positive and requires explicit ordered bounds.
+- `smooth` defaults to one masked Laplacian pass per dab. Strong smoothing can shrink a form; use a mask or
+  several gentle dabs and check the silhouette.
+- `sdf` and `visualHull` cannot be on the same component. `sdf` and the separate Catmull-Clark
+  subdivision descriptor cannot be combined on one component.
 
-## Validation rules
+The emitted geometry remains procedural Three.js code. It does not import an external sculpt mesh.
 
-- `geometryDescriptor.sdf` must be structurally valid before codegen.
-- `sdf` and `visualHull` cannot live on the same component.
-- `sdf` and `subdivide` cannot be combined for the implicit path.
-- Primitive and operation ids must stay unique.
+### Smoothing near silhouette landmarks
 
-## Acceptance criteria
+Use a local smooth dab with `"smoothMode": "tangent"` and `"iterations": 2` to even out
+vertex spacing near a cheek, sleeve, or other rounded form. This projects each smoothing move
+onto the current tangent plane to reduce inward drift. Start at low strength and mask protected
+features. Check the same orthographic views before and after the edit. The filter does not
+guarantee constant volume or preserve a sharp crease by itself. Ordinary smooth dabs retain the
+one-pass Laplacian default. Both modes accept one to six iterations.
 
-- A torso plus limb fixture emits one welded geometry with continuous normals.
-- Default object-only specs stay byte-identical.
-- Forge unit tests pass and the showcase TypeScript smoke stays clean.
+### Removing volume, joining forms, and quick smoothing
+
+Use `deflate` to remove volume with the same radius and falloff as `inflate`. Both strengths
+are positive. Use `auto-smooth` for local tangent smoothing with two passes by default. It
+respects masks. Use a low strength around silhouette and feature boundaries.
+
+Use an SDF `union` operation between two overlapping fields in the same component to combine
+them while keeping a sharper intersection. Use `smooth-union` and a blend radius for a rounded
+transition. Disjoint fields remain separate islands. Keep independent parts separate when they
+have distinct materials, movement, or visible seams.
+
+### Proportional transforms and edge control
+
+Use `scale` with three positive axis factors or `rotate` with three local Euler angles in
+radians. Both use the dab position as pivot and respect radius, falloff, masks, and symmetry.
+For example, `{"type":"scale","position":[0,0,0],"radius":0.3,"strength":0.6,"scale":[1.1,1,1]}`
+widens the local form. Set `connectedOnly: true` to limit the stroke to vertices reachable
+from the nearest affected vertex through affected edges. Use the existing crease brush for localized grooves. For bevels, set `bevelRadius`
+on individual SDF box primitives to round their edges. Per-edge bevel weights are outside this
+box-based implementation.
+
+Set `standProud.mode: "fit"` alongside `againstComponentId`, `clearance`, and `maxPush` to
+adjust a layer inward or outward toward a supported analytic ring-stack surface. The existing
+push mode remains the default. Inspect the reported unresolved count and check the fit from
+multiple angles.
+
+Set `geometryDescriptor.solidify: {"thickness": 0.02}` on a `plane-card` to create a closed
+panel centered on the original plane. Thickness is in model units. This implementation is for
+flat panels, with lattice deformation available afterward to curve the panel.

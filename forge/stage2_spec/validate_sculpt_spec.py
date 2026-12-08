@@ -18,6 +18,7 @@ from feature_acceptance_policy import feature_gate_failures, feature_review_poli
 from hair_profile import REJECTED_HAIR_PRIMITIVES, validate_hair_profile
 from material_physics import check_material_physics, check_open_boundary_sides
 from sdf_primitives import validate_sdf_descriptor
+from lattice import validate_lattice
 from vertex_paint import VertexPaintError, normalize_vertex_paint
 from subdivision import (
     ATTACHMENT_CYLINDER_SUBDIVISION_SOURCE_FACES,
@@ -486,6 +487,8 @@ def validate_stand_proud(
         proud_refs.append((component_id, against))
 
     clearance = proud.get("clearance")
+    if proud.get("mode", "push") not in ("push", "fit"):
+        errors.append(f"component {component_id!r} standProud.mode must be push or fit")
     max_push = proud.get("maxPush")
     if not is_number(clearance) or float(clearance) <= 0.0:
         errors.append(
@@ -1089,6 +1092,13 @@ def validate_geometry_descriptor(component_id: str, descriptor: Any, errors: lis
                 errors.append(f"component {component_id!r} edgeTreatment.bevelRadius must be numeric")
             if "segments" in edge and not isinstance(edge["segments"], int):
                 errors.append(f"component {component_id!r} edgeTreatment.segments must be an integer")
+    if "solidify" in descriptor:
+        solidify = descriptor["solidify"]
+        thickness = solidify.get("thickness") if isinstance(solidify, dict) else None
+        if not isinstance(solidify, dict) or set(solidify) != {"thickness"} or not is_number(thickness) or not 0 < thickness < float("inf"):
+            errors.append(f"component {component_id!r} geometryDescriptor.solidify requires positive finite thickness")
+    if "lattice" in descriptor:
+        validate_lattice(descriptor["lattice"], f"component {component_id!r} geometryDescriptor.lattice", errors)
     stack = descriptor.get("deformationStack")
     if stack is not None and not isinstance(stack, list):
         errors.append(f"component {component_id!r} geometryDescriptor.deformationStack must be an array")
@@ -1538,7 +1548,8 @@ def validate_components(
         material = component.get("material")
         if material and material not in material_ids:
             errors.append(f"component {component_id!r} references unknown material {material!r}")
-        validate_geometry_descriptor(component_id, component.get("geometryDescriptor"), errors)
+        descriptor = component.get("geometryDescriptor")
+        validate_geometry_descriptor(component_id, descriptor, errors)
         validate_stand_proud(component_id, component, errors, warnings, proud_refs)
         # three's Material.side defaults to FrontSide, which culls backfaces, so a garment opening
         # renders as a HOLE rather than as the inside of the sleeve -- indistinguishable at a glance
@@ -1553,6 +1564,9 @@ def validate_components(
                     f"component {component_id!r} has role 'hair' and may not use primitive "
                     f"{primitive!r}: {reason}"
                 )
+        if isinstance(descriptor, dict) and "solidify" in descriptor:
+            if primitive != "plane-card" or any(key in descriptor for key in ("sdf", "visualHull", "subdivide", "decimate")):
+                errors.append(f"component {component_id!r} solidify requires a plane-card without another topology modifier")
         validate_subdivision_budget(
             component_id,
             primitive,

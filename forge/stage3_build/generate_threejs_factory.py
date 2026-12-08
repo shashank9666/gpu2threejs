@@ -37,6 +37,7 @@ from subdivision import (
     TORUS_TUBULAR_SEGMENTS,
 )
 from validate_sculpt_spec import ATTACHMENT_PRIMITIVES, VALID_PRIMITIVES, validate_spec
+from sdf_primitives import MAX_SDF_RESOLUTION
 from vertex_paint import VertexPaintError, normalize_vertex_paint
 from visual_hull import MAX_VISUAL_HULL_TRIANGLES
 
@@ -720,6 +721,53 @@ function decimateGeometry(source: THREE.BufferGeometry, targetRatio: number): TH
 }'''
 
 
+_LATTICE_HELPER_SOURCE = """type CageVector = readonly [number, number, number];
+type LatticeDescriptor = {
+  readonly min: CageVector;
+  readonly max: CageVector;
+  readonly divisions: CageVector;
+  readonly controls: readonly { readonly index: CageVector; readonly offset: CageVector }[];
+};
+
+function applyLattice(geometry: THREE.BufferGeometry, cage: LatticeDescriptor): void {
+  const position = geometry.getAttribute('position');
+  const [nx, ny] = cage.divisions;
+  const key = (x: number, y: number, z: number): number => (z * ny + y) * nx + x;
+  const offsets = new Map<number, CageVector>();
+  for (const control of cage.controls) offsets.set(key(...control.index), control.offset);
+  const cell = [0, 0, 0];
+  const fraction = [0, 0, 0];
+  const point = new THREE.Vector3();
+  const delta = new THREE.Vector3();
+  for (let vertex = 0; vertex < position.count; vertex += 1) {
+    point.fromBufferAttribute(position, vertex);
+    for (let axis = 0; axis < 3; axis += 1) {
+      const t = THREE.MathUtils.clamp((point.getComponent(axis) - cage.min[axis]) /
+        (cage.max[axis] - cage.min[axis]), 0, 1) * (cage.divisions[axis] - 1);
+      cell[axis] = Math.min(Math.floor(t), cage.divisions[axis] - 2);
+      fraction[axis] = t - cell[axis];
+    }
+    delta.set(0, 0, 0);
+    for (let corner = 0; corner < 8; corner += 1) {
+      const dx = corner & 1, dy = (corner >> 1) & 1, dz = (corner >> 2) & 1;
+      const offset = offsets.get(key(cell[0] + dx, cell[1] + dy, cell[2] + dz));
+      if (!offset) continue;
+      const weight = (dx ? fraction[0] : 1 - fraction[0]) *
+        (dy ? fraction[1] : 1 - fraction[1]) * (dz ? fraction[2] : 1 - fraction[2]);
+      delta.x += offset[0] * weight;
+      delta.y += offset[1] * weight;
+      delta.z += offset[2] * weight;
+    }
+    point.add(delta);
+    position.setXYZ(vertex, point.x, point.y, point.z);
+  }
+  position.needsUpdate = true;
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+}"""
+
+
 _SDF_HELPER_SOURCE = """type SdfVector = readonly [number, number, number];
 type SdfTransform = { position?: SdfVector; translation?: SdfVector; rotation?: SdfVector; scale?: SdfVector };
 type SdfPrimitive = {
@@ -728,6 +776,7 @@ type SdfPrimitive = {
   readonly center?: SdfVector;
   readonly radius?: number | SdfVector;
   readonly height?: number;
+  readonly bevelRadius?: number;
   readonly size?: SdfVector;
   readonly dimensions?: SdfVector;
   readonly radii?: SdfVector;
@@ -736,16 +785,35 @@ type SdfPrimitive = {
 type SdfOperation = {
   readonly id?: string;
   readonly output?: string;
-  readonly type: 'smooth-union' | 'subtract' | 'intersect';
+  readonly type: 'union' | 'smooth-union' | 'subtract' | 'intersect';
   readonly left: string;
   readonly right: string;
   readonly radius?: number;
 };
+type SdfBrushType = 'draw' | 'inflate' | 'deflate' | 'clay' | 'carve' | 'crease' | 'smooth' | 'auto-smooth' | 'flatten' | 'pinch' | 'grab' | 'scale' | 'rotate' | 'mask';
+type SdfStroke = {
+  readonly type: SdfBrushType;
+  readonly position: SdfVector;
+  readonly radius: number;
+  readonly strength: number;
+  readonly normal?: SdfVector;
+  readonly offset?: SdfVector;
+  readonly scale?: SdfVector;
+  readonly rotation?: SdfVector;
+  readonly falloff?: 'smooth' | 'linear';
+  readonly smoothMode?: 'laplacian' | 'tangent';
+  readonly iterations?: number;
+  readonly connectedOnly?: boolean;
+  readonly symmetry?: 'none' | 'x' | 'y' | 'z';
+};
 type SdfDescriptor = {
   readonly primitives: readonly SdfPrimitive[];
   readonly operations?: readonly SdfOperation[];
-  readonly strokes?: readonly { readonly type: 'draw' | 'carve'; readonly position: SdfVector; readonly radius: number; readonly strength: number }[];
+  readonly strokes?: readonly SdfStroke[];
   readonly resolution: number;
+  readonly minFeatureSize?: number;
+  readonly requestedResolution?: number;
+  readonly detailResolutionLimited?: boolean;
   readonly bounds?: { readonly min: SdfVector; readonly max: SdfVector };
 };
 type SdfFunction = (point: THREE.Vector3) => number;
@@ -760,10 +828,10 @@ function sdfCapsule(point: THREE.Vector3, radius: number, height: number): numbe
   return point.distanceTo(new THREE.Vector3(0, y, 0)) - radius;
 }
 
-function sdfBox(point: THREE.Vector3, size: SdfVector): number {
+function sdfBox(point: THREE.Vector3, size: SdfVector, bevel = 0): number {
   const q = new THREE.Vector3(Math.abs(point.x), Math.abs(point.y), Math.abs(point.z))
-    .sub(new THREE.Vector3(size[0] * 0.5, size[1] * 0.5, size[2] * 0.5));
-  return q.clone().max(new THREE.Vector3()).length() + Math.min(Math.max(q.x, q.y, q.z), 0);
+    .sub(new THREE.Vector3(size[0] * 0.5 - bevel, size[1] * 0.5 - bevel, size[2] * 0.5 - bevel));
+  return q.clone().max(new THREE.Vector3()).length() + Math.min(Math.max(q.x, q.y, q.z), 0) - bevel;
 }
 
 function sdfCone(point: THREE.Vector3, radius: number, height: number): number {
@@ -775,6 +843,36 @@ function sdfCone(point: THREE.Vector3, radius: number, height: number): number {
 function sdfEllipsoid(point: THREE.Vector3, radii: SdfVector): number {
   const scaled = new THREE.Vector3(point.x / radii[0], point.y / radii[1], point.z / radii[2]);
   return (scaled.length() - 1) * Math.min(radii[0], radii[1], radii[2]);
+}
+
+function sdfStrokeCenters(stroke: SdfStroke): THREE.Vector3[] {
+  const center = new THREE.Vector3(...stroke.position);
+  const centers = [center];
+  const axis = stroke.symmetry ?? 'none';
+  const axisIndex = axis === 'x' ? 0 : axis === 'y' ? 1 : axis === 'z' ? 2 : -1;
+  if (axisIndex >= 0 && Math.abs(stroke.position[axisIndex]) > 1e-8) {
+    const reflected = center.clone();
+    reflected.setComponent(axisIndex, -reflected.getComponent(axisIndex));
+    centers.push(reflected);
+  }
+  return centers;
+}
+
+function sdfStrokeWeight(point: THREE.Vector3, stroke: SdfStroke, center: THREE.Vector3): number {
+  const radiusScale = stroke.type === 'crease' ? 0.38 : (stroke.type === 'inflate' || stroke.type === 'deflate') ? 0.82 : stroke.type === 'clay' ? 1.35 : 1;
+  const radius = stroke.radius * radiusScale;
+  const t = point.distanceTo(center) / radius;
+  if (t >= (stroke.falloff === 'linear' ? 1 : 3)) return 0;
+  if (stroke.falloff === 'linear') return (1 - t) * (1 - t);
+  return Math.exp(-4.5 * t * t);
+}
+
+function sdfStrokeInfluence(point: THREE.Vector3, stroke: SdfStroke, centers = sdfStrokeCenters(stroke)): number {
+  let weight = 0;
+  for (const center of centers) {
+    weight = Math.max(weight, sdfStrokeWeight(point, stroke, center));
+  }
+  return weight;
 }
 
 function sdfRadii(primitive: SdfPrimitive): SdfVector {
@@ -814,7 +912,7 @@ function sdfPrimitive(point: THREE.Vector3, primitive: SdfPrimitive): number {
       distance = sdfCapsule(local.point, typeof primitive.radius === 'number' ? primitive.radius : 0.25, primitive.height ?? 1);
       break;
     case 'box':
-      distance = sdfBox(local.point, primitive.size ?? primitive.dimensions ?? [1, 1, 1]);
+      distance = sdfBox(local.point, primitive.size ?? primitive.dimensions ?? [1, 1, 1], primitive.bevelRadius);
       break;
     case 'cone':
       distance = sdfCone(local.point, typeof primitive.radius === 'number' ? primitive.radius : 0.5, primitive.height ?? 1);
@@ -838,6 +936,9 @@ function sdfSample(descriptor: SdfDescriptor): SdfFunction {
     if (!left || !right) continue;
     let combined: SdfFunction;
     switch (operation.type) {
+      case 'union':
+        combined = (point) => Math.min(left(point), right(point));
+        break;
       case 'smooth-union':
         combined = (point) => smin(left(point), right(point), operation.radius ?? 0.1);
         break;
@@ -853,22 +954,176 @@ function sdfSample(descriptor: SdfDescriptor): SdfFunction {
   }
   const surface = result ?? (() => Infinity);
   if (!descriptor.strokes?.length) return surface;
-  // Each stroke applies a smooth, localized displacement to the composed field.
-  // Its Gaussian falloff is truncated at 3 radii to keep the edit local and cheap.
+  const preparedStrokes = descriptor.strokes.map((stroke) => ({ stroke, centers: sdfStrokeCenters(stroke) }));
+  // Field brushes edit the implicit surface before polygonization. Mesh brushes are applied
+  // afterwards so smoothing, flattening, grabbing, pinching, and masks can use vertex adjacency.
   return (point) => {
     let distance = surface(point);
-    for (const stroke of descriptor.strokes ?? []) {
-      const dx = point.x - stroke.position[0];
-      const dy = point.y - stroke.position[1];
-      const dz = point.z - stroke.position[2];
-      const radiusSq = stroke.radius * stroke.radius;
-      const distanceSq = dx * dx + dy * dy + dz * dz;
-      if (distanceSq > 9 * radiusSq) continue;
-      const influence = stroke.strength * Math.exp(-4.5 * distanceSq / radiusSq);
-      distance += stroke.type === 'carve' ? influence : -influence;
+    let protection = 0;
+    for (const { stroke, centers } of preparedStrokes) {
+      const weight = sdfStrokeInfluence(point, stroke, centers);
+      if (stroke.type === 'mask') {
+        protection = 1 - (1 - protection) * (1 - Math.min(1, stroke.strength * weight));
+        continue;
+      }
+      if (stroke.type === 'smooth' || stroke.type === 'auto-smooth' || stroke.type === 'flatten' || stroke.type === 'pinch' || stroke.type === 'grab' || stroke.type === 'scale' || stroke.type === 'rotate') continue;
+      const influence = stroke.strength * weight * (1 - protection);
+      if (stroke.type === 'carve' || stroke.type === 'crease' || stroke.type === 'deflate') distance += influence;
+      else distance -= influence;
     }
     return distance;
   };
+}
+
+function applySdfMeshStrokes(geometry: THREE.BufferGeometry, strokes: readonly SdfStroke[]): THREE.BufferGeometry {
+  const position = geometry.getAttribute('position');
+  const index = geometry.getIndex();
+  if (!position || !index || strokes.length === 0) return geometry;
+  geometry.userData.sculptBrushes = strokes.map((stroke) => ({ ...stroke }));
+  if (!strokes.some((stroke) => stroke.type === 'smooth' || stroke.type === 'auto-smooth' || stroke.type === 'flatten' || stroke.type === 'pinch' || stroke.type === 'grab' || stroke.type === 'scale' || stroke.type === 'rotate' || stroke.type === 'mask')) return geometry;
+  let neighbors: Set<number>[] | null = null;
+  const ensureNeighbors = (): Set<number>[] => {
+    if (neighbors) return neighbors;
+    neighbors = Array.from({ length: position.count }, () => new Set<number>());
+    for (let i = 0; i + 2 < index.count; i += 3) {
+      const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2);
+      neighbors[a].add(b); neighbors[a].add(c);
+      neighbors[b].add(a); neighbors[b].add(c);
+      neighbors[c].add(a); neighbors[c].add(b);
+    }
+    return neighbors;
+  };
+  const mask = new Float32Array(position.count);
+  const point = new THREE.Vector3();
+  const strengthAt = (vertex: number, stroke: SdfStroke, center: THREE.Vector3): number => {
+    point.fromBufferAttribute(position, vertex);
+    return stroke.strength * sdfStrokeWeight(point, stroke, center) * (1 - mask[vertex]);
+  };
+  const fieldBrushes = new Set<SdfBrushType>(['draw', 'inflate', 'deflate', 'clay', 'carve', 'crease']);
+  for (const stroke of strokes) {
+    const centers = sdfStrokeCenters(stroke);
+    if (stroke.type === 'mask') {
+      for (let vertex = 0; vertex < position.count; vertex += 1) {
+        point.fromBufferAttribute(position, vertex);
+        const influence = stroke.strength * sdfStrokeInfluence(point, stroke, centers);
+        mask[vertex] = 1 - (1 - mask[vertex]) * (1 - Math.min(1, influence));
+      }
+      continue;
+    }
+    if (fieldBrushes.has(stroke.type)) continue;
+    if (stroke.type === 'smooth' || stroke.type === 'auto-smooth') {
+      const adjacency = ensureNeighbors();
+      const weights = new Float32Array(position.count);
+      for (let vertex = 0; vertex < position.count; vertex += 1) {
+        point.fromBufferAttribute(position, vertex);
+        weights[vertex] = stroke.strength * sdfStrokeInfluence(point, stroke, centers) * (1 - mask[vertex]);
+      }
+      const displacement = new THREE.Vector3();
+      const normal = new THREE.Vector3();
+      const autoSmooth = stroke.type === 'auto-smooth';
+      const tangent = (stroke.smoothMode ?? (autoSmooth ? 'tangent' : 'laplacian')) === 'tangent';
+      for (let iteration = 0; iteration < (stroke.iterations ?? (autoSmooth ? 2 : 1)); iteration += 1) {
+        if (tangent) geometry.computeVertexNormals();
+        const normals = geometry.getAttribute('normal');
+        const before = new Float32Array(position.array as ArrayLike<number>);
+        for (let vertex = 0; vertex < position.count; vertex += 1) {
+          const adjacent = adjacency[vertex];
+          const amount = weights[vertex];
+          if (adjacent.size === 0 || amount <= 1e-5) continue;
+          displacement.set(0, 0, 0);
+          for (const neighbor of adjacent) {
+            displacement.add(point.fromArray(before, neighbor * 3));
+          }
+          point.fromArray(before, vertex * 3);
+          displacement.multiplyScalar(1 / adjacent.size).sub(point);
+          if (tangent) {
+            normal.fromBufferAttribute(normals, vertex).normalize();
+            displacement.addScaledVector(normal, -displacement.dot(normal));
+          }
+          point.addScaledVector(displacement, amount);
+          position.setXYZ(vertex, point.x, point.y, point.z);
+        }
+      }
+      position.needsUpdate = true;
+      continue;
+    }
+    for (const center of centers) {
+      let normal = stroke.normal ? new THREE.Vector3(...stroke.normal).normalize() : new THREE.Vector3(0, 1, 0);
+      let offset = stroke.offset ? new THREE.Vector3(...stroke.offset) : new THREE.Vector3();
+      if (stroke.symmetry === 'x' && center.x !== stroke.position[0]) { normal.x *= -1; offset.x *= -1; }
+      if (stroke.symmetry === 'y' && center.y !== stroke.position[1]) { normal.y *= -1; offset.y *= -1; }
+      if (stroke.symmetry === 'z' && center.z !== stroke.position[2]) { normal.z *= -1; offset.z *= -1; }
+      const angles = new THREE.Vector3(...(stroke.rotation ?? [0, 0, 0]));
+      if (stroke.symmetry === 'x' && center.x !== stroke.position[0]) { angles.y *= -1; angles.z *= -1; }
+      if (stroke.symmetry === 'y' && center.y !== stroke.position[1]) { angles.x *= -1; angles.z *= -1; }
+      if (stroke.symmetry === 'z' && center.z !== stroke.position[2]) { angles.x *= -1; angles.y *= -1; }
+      const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(angles.x, angles.y, angles.z));
+      const blendedRotation = new THREE.Quaternion();
+      let connected: Set<number> | undefined;
+      if (stroke.connectedOnly) {
+        const adjacency = ensureNeighbors();
+        let nearest = -1;
+        let best = Infinity;
+        for (let vertex = 0; vertex < position.count; vertex += 1) {
+          const distance = point.fromBufferAttribute(position, vertex).distanceToSquared(center);
+          if (distance < best && strengthAt(vertex, stroke, center) > 1e-5) {
+            best = distance;
+            nearest = vertex;
+          }
+        }
+        connected = new Set<number>();
+        if (nearest >= 0) {
+          const queue = [nearest];
+          connected.add(nearest);
+          for (let cursor = 0; cursor < queue.length; cursor += 1) {
+            for (const neighbor of adjacency[queue[cursor]]) {
+              if (!connected.has(neighbor) && strengthAt(neighbor, stroke, center) > 1e-5) {
+                connected.add(neighbor);
+                queue.push(neighbor);
+              }
+            }
+          }
+        }
+      }
+      for (let vertex = 0; vertex < position.count; vertex += 1) {
+        point.fromBufferAttribute(position, vertex);
+        if (connected && !connected.has(vertex)) continue;
+        const amount = strengthAt(vertex, stroke, center);
+        if (amount <= 1e-5) continue;
+        if (stroke.type === 'flatten') {
+          const signedDistance = point.clone().sub(center).dot(normal);
+          point.addScaledVector(normal, -signedDistance * amount);
+        } else if (stroke.type === 'grab') {
+          point.addScaledVector(offset, amount);
+        } else if (stroke.type === 'scale' && stroke.scale) {
+          point.sub(center);
+          point.x *= 1 + (stroke.scale[0] - 1) * amount;
+          point.y *= 1 + (stroke.scale[1] - 1) * amount;
+          point.z *= 1 + (stroke.scale[2] - 1) * amount;
+          point.add(center);
+        } else if (stroke.type === 'rotate' && stroke.rotation) {
+          point.sub(center).applyQuaternion(blendedRotation.identity().slerp(rotation, amount)).add(center);
+        } else if (stroke.type === 'pinch') {
+          point.lerp(center, amount);
+        }
+        position.setXYZ(vertex, point.x, point.y, point.z);
+      }
+    }
+    position.needsUpdate = true;
+  }
+  if (mask.some((value) => value > 0)) {
+    geometry.userData.sculptMask = {
+      vertexCount: mask.length,
+      protectedVertexCount: mask.reduce((count, value) => count + Number(value > 0.05), 0),
+    };
+  }
+  if (strokes.some((stroke) => stroke.type === 'smooth' || stroke.type === 'auto-smooth' || stroke.type === 'flatten' || stroke.type === 'pinch' || stroke.type === 'grab' || stroke.type === 'scale' || stroke.type === 'rotate')) {
+    geometry.deleteAttribute('normal');
+    geometry.computeVertexNormals();
+  }
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return geometry;
 }
 
 function polygonizeSdf(descriptor: SdfDescriptor): THREE.BufferGeometry {
@@ -1028,8 +1283,14 @@ function polygonizeSdf(descriptor: SdfDescriptor): THREE.BufferGeometry {
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geometry.setIndex(indices);
+  geometry.userData.sdfResolutionUsed = resolution;
+  if (descriptor.minFeatureSize !== undefined) {
+    geometry.userData.minFeatureSize = descriptor.minFeatureSize;
+  }
+  if (descriptor.requestedResolution !== undefined) geometry.userData.requestedResolution = descriptor.requestedResolution;
+  if (descriptor.detailResolutionLimited !== undefined) geometry.userData.detailResolutionLimited = descriptor.detailResolutionLimited;
   geometry.computeBoundingSphere();
-  return geometry;
+  return applySdfMeshStrokes(geometry, descriptor.strokes ?? []);
 }"""
 
 
@@ -1422,7 +1683,7 @@ function subdivideCatmullClark(source: THREE.BufferGeometry, iterations: number)
 
 
 def capped_sdf(sdf: dict[str, Any], segments: dict[str, int]) -> dict[str, Any]:
-    """Clamp an SDF descriptor's sampling grid to the tessellation tier's ceiling.
+    """Resolve requested feature scale, then clamp it to the tessellation tier ceiling.
 
     Lowering the grid is the only lever an implicit surface has: it has no segment counts.
     The author's value is kept when it is already at or below the ceiling, so a deliberately
@@ -1432,9 +1693,24 @@ def capped_sdf(sdf: dict[str, Any], segments: dict[str, int]) -> dict[str, Any]:
     resolution = sdf.get("resolution")
     if not isinstance(ceiling, int) or not isinstance(resolution, int) or isinstance(resolution, bool):
         return sdf
-    if resolution <= ceiling:
+    requested = resolution
+    feature_size = sdf.get("minFeatureSize")
+    bounds = sdf.get("bounds")
+    if isinstance(feature_size, (int, float)) and not isinstance(feature_size, bool) and feature_size > 0 and isinstance(bounds, dict):
+        minimum, maximum = bounds.get("min"), bounds.get("max")
+        if isinstance(minimum, list) and isinstance(maximum, list) and len(minimum) == len(maximum) == 3:
+            span = max(float(hi) - float(lo) for lo, hi in zip(minimum, maximum))
+            requested = max(requested, int(math.ceil(span / (float(feature_size) * 0.5))))
+    resolved = min(requested, MAX_SDF_RESOLUTION)
+    capped = min(resolved, ceiling)
+    if capped == resolution and requested == resolution:
         return sdf
-    return {**sdf, "resolution": ceiling}
+    return {
+        **sdf,
+        "resolution": capped,
+        "requestedResolution": requested,
+        "detailResolutionLimited": capped < requested,
+    }
 
 
 _STAND_PROUD_HELPER_SOURCE = '''\
@@ -1501,6 +1777,7 @@ function applyStandProud(
   stack: ProudRingStack,
   clearance: number,
   maxPush: number,
+  fitSurface = false,
 ): void {
   const position = geometry.getAttribute('position') as THREE.BufferAttribute;
   marcher.updateWorldMatrix(true, false);
@@ -1534,16 +1811,20 @@ function applyStandProud(
     let travelled = 0;
     for (let step = 0; step < 24; step += 1) {
       const gap = ringStackDistance(stack, p.x, p.y, p.z);
-      if (gap >= clearance) break;
-      const move = Math.min(Math.max(0.002, clearance - gap), maxPush - travelled);
+      const remaining = clearance - gap;
+      if (fitSurface ? Math.abs(remaining) <= 0.001 : remaining <= 0) break;
+      const direction = Math.sign(remaining);
+      const inwardLimit = !onAxis && direction < 0 ? Math.hypot(p.x, p.z) : Infinity;
+      const move = Math.min(Math.max(fitSurface ? 0 : 0.002, Math.abs(remaining)), maxPush - travelled, inwardLimit);
       if (move <= 0) break;
-      p.x += sx * move;
-      p.y += sy * move;
-      p.z += sz * move;
+      p.x += sx * move * direction;
+      p.y += sy * move * direction;
+      p.z += sz * move * direction;
       travelled += move;
     }
 
-    if (ringStackDistance(stack, p.x, p.y, p.z) < clearance) unresolved += 1;
+    const finalGap = ringStackDistance(stack, p.x, p.y, p.z);
+    if (fitSurface ? Math.abs(finalGap - clearance) > 0.001 : finalGap < clearance) unresolved += 1;
 
     p.applyMatrix4(fromTarget);
     position.setXYZ(i, p.x, p.y, p.z);
@@ -1552,11 +1833,13 @@ function applyStandProud(
   position.needsUpdate = true;
   geometry.computeVertexNormals();
 
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
   geometry.userData.standProud = { clearance, maxPush, unresolved, total: position.count };
   if (unresolved > 0) {
     console.warn(
       `standProud: ${unresolved}/${position.count} vertices could not reach ${clearance} within ` +
-      `maxPush ${maxPush}. They are still inside the target and will render as bare patches. ` +
+      `maxPush ${maxPush}. Inspect the fitted vertices against the target. ` +
       `Raise maxPush, or move the component out so it does not start that deep.`,
     );
   }
@@ -2474,6 +2757,7 @@ def generate(spec: dict[str, Any], pass_id: str) -> str:
             "rings": rings,
             "clearance": float(clearance),
             "maxPush": float(max_push),
+            "fitSurface": proud.get("mode") == "fit",
         })
     if stand_proud_jobs:
         lines.extend(_STAND_PROUD_HELPER_SOURCE.splitlines())
@@ -2494,6 +2778,10 @@ def generate(spec: dict[str, Any], pass_id: str) -> str:
                 str(MAX_VISUAL_HULL_TRIANGLES),
             ).splitlines()
         )
+        lines.append("")
+    if any(isinstance(c.get("geometryDescriptor"), dict) and
+           "lattice" in c["geometryDescriptor"] for c in components):
+        lines.extend(_LATTICE_HELPER_SOURCE.splitlines())
         lines.append("")
     if implicit_components:
         lines.extend(_SDF_HELPER_SOURCE.splitlines())
@@ -3588,6 +3876,15 @@ def generate(spec: dict[str, Any], pass_id: str) -> str:
                 f"    ? new THREE.CylinderGeometry({endpoint_var}.endRadius, {endpoint_var}.baseRadius, {endpoint_var}.length, {seg['ATTACHMENT_CYLINDER_RADIAL_SEGMENTS']}, {seg['ATTACHMENT_CYLINDER_HEIGHT_SEGMENTS']})",
                 f"    : {geometry_for(primitive, component, False, seg)};",
             ]
+        solidify = geometry_descriptor.get("solidify")
+        if primitive == "plane-card" and isinstance(solidify, dict):
+            geometry_lines = [f"  const {component_var}Geometry = new THREE.BoxGeometry(1, 1, 1, "
+                              f"{seg['PLANE_WIDTH_SEGMENTS']}, {seg['PLANE_HEIGHT_SEGMENTS']}, 1);"]
+            thickness = solidify["thickness"]
+            sx, sy, _ = scale_triple(component, transform)
+            component_scale = f"{sx}, {sy}, {thickness}"
+        else:
+            component_scale = scale_vector(component, transform)
         ratio = decimate_ratio(component)
         if ratio is not None:
             # Renaming the dense result and binding the decimated one to the name everything
@@ -3672,8 +3969,13 @@ def generate(spec: dict[str, Any], pass_id: str) -> str:
                 # Every other primitive is authored unit-sized in geometry_for(); its real
                 # dimensions are applied to the vertex data now, not to the pivot's .scale.
                 f"  if (!{endpoint_var}) {{",
-                f"    {component_var}Geometry.scale({scale_vector(component, transform)});",
+                f"    {component_var}Geometry.scale({component_scale});",
                 "  }",
+                *(
+                    [f"  applyLattice({component_var}Geometry, {json_literal(geometry_descriptor['lattice'])});"]
+                    if "lattice" in geometry_descriptor
+                    else []
+                ),
                 # After the scale, so the ramp spans the mass's real extent rather than its unit
                 # extent, and before the mesh, so the colour attribute exists when the material
                 # reads it.
@@ -3905,6 +4207,7 @@ def generate(spec: dict[str, Any], pass_id: str) -> str:
                 f"      {json_literal({'rings': job['rings']})},",
                 f"      {job['clearance']},",
                 f"      {job['maxPush']},",
+                *(["      true,"] if job["fitSurface"] else []),
                 "    );",
                 "  }",
             ])

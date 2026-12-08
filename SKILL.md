@@ -74,6 +74,13 @@ Sculpt from a photo, in order — never one-shot a mesh:
 State explicitly when output is approximate/stylized/low-poly. A single image cannot reveal
 hidden sides or guarantee exact geometry — say so instead of faking confidence.
 
+Before assessment or modeling, create and review `reference-evidence.json` with
+`forge/stage1_intake/inventory_reference_evidence.py`. It must list every supplied view/map and
+explicitly mark absent optional channels. One RGB image is sufficient to proceed: unknown or missing
+depth, height, normal, roughness, AO, and shadow evidence must not block the build. Keep user images,
+AI-derived estimates, and geometry/render outputs labeled by provenance; AO and shadows generated
+from the fitted model are outputs, not required inputs.
+
 ## Mandatory Local State Gate
 
 Conversation context is disposable; `.img2threejs/state.json` is the local checklist authority.
@@ -125,7 +132,15 @@ Full flags: `grimoire/scripts.md`. Never let a script *score* visuals — that i
    what the single view hides. Observation before inference; controlled 3D vocabulary; 3D
    object-space not 2D image-space. Then probe local images:
    `forge/stage1_intake/probe_image.py <image>` (metadata only, not a visual check).
-1a. **Local Spec Search** — after image analysis, before writing or refining a spec, pull local
+1a. **Inventory every supplied image/map before assessment or modeling:**
+    `python3 forge/stage1_intake/inventory_reference_evidence.py <reference-rgb> --asset roughness=PATH --out reference-evidence.json`.
+    Repeat `--asset CHANNEL=PATH` for available views/maps; omit absent ones. Optionally tag a
+    non-user asset as `--asset CHANNEL=SOURCE=PATH` (`ai-estimate`, `derived-from-reference`,
+    `derived-from-geometry`, or `other`). Review the RGB reference and each available asset. Preserve
+    explicit `not-provided` entries. This is a file/provenance inventory, not semantic validation:
+    inspect map conventions, alignment, and confidence before use. The manifest is required evidence
+    before spec authoring; missing optional maps are unknown, never a reason to stop.
+1b. **Local Spec Search** — after image analysis, before writing or refining a spec, pull local
     domain evidence (anatomy/PBR/wear/geometry/runtime/physics) rather than inventing it:
     `python3 forge/stage2_spec/new_pre_spec_assessment.py "Name" --image <img> --out assessment.json`
     (auto-runs BM25 over the `core_3d` collection, or the collection a declared domain contributes
@@ -134,11 +149,11 @@ Full flags: `grimoire/scripts.md`. Never let a script *score* visuals — that i
     (bilingual terms, focused `search_specs.py` retrieval, cache rules):
     `grimoire/intake/local_spec_search.md`. MUST read it before retrying an incomplete or
     domain-specific query.
-1b. **Domain intake** — when a domain plugin serves the item, complete its intake steps before
+1c. **Domain intake** — when a domain plugin serves the item, complete its intake steps before
     pre-spec authoring (admission, heuristic signal, classification, family/route resolution).
     MUST read the contract its step names, completely, before creating the manifest or
     running pre-spec assessment.
-1c. **Optional fidelity evidence adapters** — only when they improve an observed weak point; the
+1d. **Optional fidelity evidence adapters** — only when they improve an observed weak point; the
     stdlib core remains authoritative. Thin/complex masks → local SAM2; character face/pose →
     MediaPipe; weak front/back cues → Depth Anything V2
     (`forge/stage1_intake/run_vision_adapter.py <segment|landmarks|depth> ...`; every adapter emits
@@ -464,3 +479,25 @@ must operate on the real showcase/browser route and leave readable PNGs in the w
 - **Implementation**: the above briefly, then edit code; verify with typecheck/build + a screenshot.
 - **Not feasible**: name the blocker, ask for more views / cleaner image / accepted stylization /
   a narrower target. "This cannot reach the requested fidelity from this image" is a valid result.
+
+For complex anatomy with aligned orthographic evidence, use the landmark fit and model
+projection review in [Landmark fitting for complex forms](docs/IMAGE_RECONSTRUCTION_PIPELINE.md#landmark-fitting-for-complex-forms).
+Use the resulting residuals to target jaw, eye, joint, and garment edits. Preserve unknown
+coordinates when a view does not constrain them.
+
+After fitting landmarks, use [aligned silhouette review](docs/IMAGE_RECONSTRUCTION_PIPELINE.md#aligned-silhouette-review)
+for complex shapes with comparable orthographic views. Freeze the alignment, inspect the largest
+part-level mismatch, edit the affected form, and compare the same views and regions again.
+
+To revise a component against landmark evidence, use the [lattice deformation guide](docs/IMAGE_RECONSTRUCTION_PIPELINE.md#lattice-deformation-for-landmark-fitting).
+
+For clean front/rear turnarounds, the [optional depth-map blockout](docs/IMAGE_RECONSTRUCTION_PIPELINE.md#optional-depth-map-blockout-from-front-and-rear)
+can produce a first mesh. Inspect the merged mask and treat the depth as inferred evidence.
+Use matched side views and part-level sculpt edits to refine thickness and overlapping forms.
+
+To turn landmark measurements into a candidate spec edit, run the [component lattice fitter](docs/IMAGE_RECONSTRUCTION_PIPELINE.md#fit-a-component-lattice-from-measured-landmarks).
+Use the report to select a candidate, then rebuild and compare silhouettes and part clearance from fixed views.
+
+When the local reference search leaves a concrete modeling question, use the
+[research workflow](docs/IMAGE_RECONSTRUCTION_PIPELINE.md#research-when-the-reference-leaves-a-modeling-decision-open).
+Record which decision the source informs, then verify it against the image in the review views.

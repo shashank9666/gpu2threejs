@@ -36,3 +36,11 @@ inspection plus GLB and FBX export; it does not edit the model or require maps t
 Three.js is MIT licensed. The FBX exporter is MIT licensed by Comfy Org, and its `fflate`
 dependency is MIT licensed; notices are kept in `THREE-LICENSE.txt`, `FBX-LICENSE.txt`, and
 `FFLATE-LICENSE.txt`.
+
+For automated comparison of any loaded GLB or generated factory, call
+`window.captureModelReview('front')` in the viewer. It returns PNG data URLs for the orthographic
+beauty render and silhouette, plus the pixel frame needed by the silhouette comparison manifest.
+Pass the returned `registration` as the second argument when capturing a revision in the same model
+coordinate system. Use the same viewport size for repeated captures. Use `front`, `side`, or `back`.
+The mask shows visible mesh geometry with a solid material. Alpha-cutout details need a separate
+mask if their transparency defines the silhouette.

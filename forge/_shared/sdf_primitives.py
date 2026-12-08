@@ -7,16 +7,21 @@ from typing import Any
 
 
 VALID_SDF_PRIMITIVES = {"sphere", "capsule", "box", "cone", "ellipsoid"}
-VALID_SDF_OPERATIONS = {"smooth-union", "subtract", "intersect"}
+VALID_SDF_OPERATIONS = {"union", "smooth-union", "subtract", "intersect"}
 MAX_SDF_PRIMITIVES = 64
 MAX_SDF_OPERATIONS = 128
 MAX_SDF_RESOLUTION = 128
 MAX_SDF_STROKES = 256
-_PRIMITIVE_FIELDS = {"id", "type", "center", "radius", "height", "size", "dimensions", "radii", "transform"}
+_PRIMITIVE_FIELDS = {"id", "type", "center", "radius", "height", "size", "dimensions", "radii", "transform", "bevelRadius"}
 _VECTOR_FIELDS = {"center", "size", "radii"}
 _TRANSFORM_FIELDS = {"position", "translation", "rotation", "scale"}
 _OPERATION_FIELDS = {"id", "output", "type", "left", "right", "radius"}
-_STROKE_FIELDS = {"type", "position", "radius", "strength"}
+_STROKE_FIELDS = {"type", "position", "radius", "strength", "normal", "offset", "falloff", "symmetry", "smoothMode", "iterations", "scale", "rotation", "connectedOnly"}
+_SDF_STROKE_TYPES = {
+    "draw", "inflate", "deflate", "clay", "carve", "crease",
+    "smooth", "auto-smooth", "flatten", "pinch", "grab", "scale", "rotate", "mask",
+}
+_MESH_STROKE_TYPES = {"smooth", "auto-smooth", "flatten", "pinch", "grab", "scale", "rotate", "mask"}
 
 
 def _is_number(value: Any) -> bool:
@@ -94,6 +99,15 @@ def _validate_primitive(primitive: Any, index: int, ids: set[str], errors: list[
         _validate_positive(primitive.get("height"), f"{label}.height", errors)
     if primitive_type == "box" and "size" not in primitive:
         _validate_vector(primitive.get("dimensions"), f"{label}.dimensions", errors, positive=True)
+    if "bevelRadius" in primitive:
+        bevel = primitive["bevelRadius"]
+        size = primitive.get("size", primitive.get("dimensions"))
+        if primitive_type != "box":
+            errors.append(f"{label}.bevelRadius is only supported for box")
+        elif not _is_number(bevel) or bevel <= 0:
+            errors.append(f"{label}.bevelRadius must be positive")
+        elif isinstance(size, list) and len(size) == 3 and all(_is_number(v) for v in size) and bevel >= min(size) / 2:
+            errors.append(f"{label}.bevelRadius must be less than half the smallest box dimension")
     if primitive_type == "ellipsoid" and "radii" not in primitive:
         _validate_vector(primitive.get("radius"), f"{label}.radius", errors, positive=True)
     _validate_finite(primitive, label, errors)
@@ -108,7 +122,7 @@ def _validate_operation(operation: Any, index: int, known_ids: set[str], errors:
         if field not in _OPERATION_FIELDS:
             errors.append(f"{label}.{field} is not supported")
     operation_type = operation.get("type")
-    if operation_type not in VALID_SDF_OPERATIONS:
+    if not isinstance(operation_type, str) or operation_type not in VALID_SDF_OPERATIONS:
         errors.append(f"{label}.type must be one of: {', '.join(sorted(VALID_SDF_OPERATIONS))}")
     for side in ("left", "right"):
         value = operation.get(side)
@@ -139,14 +153,58 @@ def _validate_stroke(stroke: Any, index: int, errors: list[str]) -> None:
     for field in stroke:
         if field not in _STROKE_FIELDS:
             errors.append(f"{label}.{field} is not supported")
-    if stroke.get("type") not in {"draw", "carve"}:
-        errors.append(f"{label}.type must be one of: carve, draw")
+    stroke_type = stroke.get("type")
+    if not isinstance(stroke_type, str) or stroke_type not in _SDF_STROKE_TYPES:
+        errors.append(f"{label}.type must be one of: {', '.join(sorted(_SDF_STROKE_TYPES))}")
+        return
     _validate_vector(stroke.get("position"), f"{label}.position", errors)
     _validate_positive(stroke.get("radius"), f"{label}.radius", errors)
     _validate_positive(stroke.get("strength"), f"{label}.strength", errors)
-    if _is_number(stroke.get("radius")) and _is_number(stroke.get("strength")):
+    if stroke_type in _MESH_STROKE_TYPES and _is_number(stroke.get("strength")):
+        if float(stroke["strength"]) > 1.0:
+            errors.append(f"{label}.strength must not exceed 1 for mesh brushes")
+    elif _is_number(stroke.get("radius")) and _is_number(stroke.get("strength")):
         if float(stroke["strength"]) > float(stroke["radius"]) * 2.0:
             errors.append(f"{label}.strength must not exceed twice its radius")
+    if "normal" in stroke:
+        _validate_vector(stroke["normal"], f"{label}.normal", errors)
+        normal = stroke["normal"]
+        if isinstance(normal, list) and len(normal) == 3 and all(_is_number(v) for v in normal):
+            if sum(float(v) ** 2 for v in normal) <= 1e-12:
+                errors.append(f"{label}.normal must not be zero")
+    if "offset" in stroke:
+        _validate_vector(stroke["offset"], f"{label}.offset", errors)
+        offset = stroke["offset"]
+        if isinstance(offset, list) and len(offset) == 3 and all(_is_number(v) for v in offset):
+            if sum(float(v) ** 2 for v in offset) <= 1e-12:
+                errors.append(f"{label}.offset must not be zero")
+    if stroke_type == "flatten" and "normal" not in stroke:
+        errors.append(f"{label}.normal is required for flatten")
+    elif "normal" in stroke and stroke_type != "flatten":
+        errors.append(f"{label}.normal is supported only for flatten")
+    if stroke_type == "grab" and "offset" not in stroke:
+        errors.append(f"{label}.offset is required for grab")
+    elif "offset" in stroke and stroke_type != "grab":
+        errors.append(f"{label}.offset is supported only for grab")
+    for field, brush in (("scale", "scale"), ("rotation", "rotate")):
+        if stroke_type == brush:
+            _validate_vector(stroke.get(field), f"{label}.{field}", errors, positive=field == "scale")
+        elif field in stroke:
+            errors.append(f"{label}.{field} is only supported for {brush}")
+    if "connectedOnly" in stroke and (stroke_type not in ("scale", "rotate") or not isinstance(stroke["connectedOnly"], bool)):
+        errors.append(f"{label}.connectedOnly must be a boolean on scale or rotate")
+    if "smoothMode" in stroke or "iterations" in stroke:
+        if stroke_type not in ("smooth", "auto-smooth"):
+            errors.append(f"{label}.smoothMode and iterations are only supported for smooth and auto-smooth")
+        if stroke.get("smoothMode", "laplacian") not in ("laplacian", "tangent"):
+            errors.append(f"{label}.smoothMode must be laplacian or tangent")
+        iterations = stroke.get("iterations", 1)
+        if type(iterations) is not int or not 1 <= iterations <= 6:
+            errors.append(f"{label}.iterations must be an integer from 1 to 6")
+    if stroke.get("falloff", "smooth") not in {"smooth", "linear"}:
+        errors.append(f"{label}.falloff must be smooth or linear")
+    if stroke.get("symmetry", "none") not in {"none", "x", "y", "z"}:
+        errors.append(f"{label}.symmetry must be none, x, y, or z")
     _validate_finite(stroke, label, errors)
 
 
@@ -186,6 +244,10 @@ def validate_sdf_descriptor(component_id: str, descriptor: Any, errors: list[str
         errors.append(f"{label}.resolution must be an integer from 4 to {MAX_SDF_RESOLUTION}")
     elif resolution > MAX_SDF_RESOLUTION:
         errors.append(f"{label}.resolution must not exceed {MAX_SDF_RESOLUTION}")
+    if "minFeatureSize" in descriptor:
+        _validate_positive(descriptor["minFeatureSize"], f"{label}.minFeatureSize", errors)
+        if "bounds" not in descriptor:
+            errors.append(f"{label}.bounds is required when minFeatureSize is set")
     bounds = descriptor.get("bounds")
     if bounds is not None:
         if not isinstance(bounds, dict):

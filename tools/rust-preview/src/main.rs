@@ -107,9 +107,8 @@ fn content_type(path: &std::path::Path) -> &'static str {
 }
 
 fn run_model_server(model: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let viewer = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("viewer.html");
-    let html = fs::read_to_string(viewer)?;
-    let viewer_js = fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("viewer.bundle.js"))?;
+    let html = include_str!("../viewer.html");
+    let viewer_js = include_bytes!("../viewer.bundle.js");
     let model_name = model
         .file_name()
         .and_then(|x| x.to_str())
@@ -135,7 +134,7 @@ fn run_model_server(model: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         for request in server.incoming_requests() {
             let (body, content_type) = match request.url().split('?').next().unwrap_or("/") {
                 "/" => (html.as_bytes().to_vec(), "text/html; charset=utf-8"),
-                "/viewer.bundle.js" => (viewer_js.clone(), "text/javascript; charset=utf-8"),
+                "/viewer.bundle.js" => (viewer_js.to_vec(), "text/javascript; charset=utf-8"),
                 path if path.starts_with("/model/") => (model_bytes.clone(), model_content_type),
                 _ => (b"Not found".to_vec(), "text/plain"),
             };

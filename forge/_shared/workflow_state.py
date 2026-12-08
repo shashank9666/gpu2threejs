@@ -22,6 +22,11 @@ REFINE_ACTIONS: Final = {"refine-spec", "refine-code"}
 SETUP_STEPS: Final = (
     ("image-analysis", "Read grimoire/intake/image_analysis.md and analyze {reference}"),
     (
+        "reference-evidence-inventory",
+        "python3 forge/stage1_intake/inventory_reference_evidence.py {reference}"
+        " [--asset CHANNEL[=SOURCE]=PATH ...] --out reference-evidence.json",
+    ),
+    (
         "reference-suitability",
         "Read grimoire/intake/validation_rubric.md and record a pass, conditional, or reject verdict for {reference}",
     ),

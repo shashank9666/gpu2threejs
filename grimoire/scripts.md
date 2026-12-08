@@ -66,6 +66,22 @@ geometry generation. To inspect the conservative blockout mesh:
 
 Use `--force` to replace existing outputs.
 
+## Reference evidence inventory — required before modeling
+
+Create an explicit inventory before assessment/spec authoring, even for a single image:
+
+`python forge/stage1_intake/inventory_reference_evidence.py reference.png --asset view-front=front.png --asset roughness=roughness.png --out work/reference-evidence.json`
+
+Repeat `--asset CHANNEL=PATH` for each user-supplied image/map. To label an AI estimate or a map
+derived from geometry, use `--asset CHANNEL=SOURCE=PATH`, for example
+`--asset depth=ai-estimate=work/depth.png`. The manifest records hashes, file type, dimensions,
+source, available channels, and `not-provided` optional channels. It does not validate map semantics
+or conventions; the AI must inspect and annotate those before using the evidence. A lone RGB
+reference sets `modelingMayProceed` to true. Missing maps remain unknown and do not block modeling.
+Curvature, AO, and shadow outputs are generated from fitted geometry/scene lighting. A user-supplied
+AO or shadow image can also be listed as optional reference evidence, but painted lighting is not
+ground-truth geometry.
+
 ## stage2_spec/new_pre_spec_assessment.py
 `stage2_spec/new_pre_spec_assessment.py "Name" [--image IMG] [--complexity simple|moderate|complex|ultra-complex] --out assessment.json [--force]`
 Emits a pre-spec assessment + `qualityContract` skeleton. Refine `--complexity` after looking at
@@ -218,6 +234,16 @@ Use `--force` for the next pass only after preserving valid hand refinements in 
 Do not regenerate after `refine-code`; edit the existing artifact. Regenerate with `--force` after
 `refine-spec` or when advancing to a new pass.
 
+## AI-authored SDF sculpt tools
+
+When the AI needs one welded organic component, use the implicit SDF path and its ordered brush
+dabs (`draw`, `inflate`, `clay`, `carve`, `crease`, `smooth`, `flatten`, `pinch`, `grab`, `mask`).
+Set `symmetry` only when supported by the reference, and use an early `mask` to protect identity
+features from later dabs. `minFeatureSize` selects component resolution from the smallest required
+form; the actual grid is recorded if the triangle tier limits it. Mesh smoothing and deformation
+recompute normals, but strong smoothing can shrink silhouettes, so compare the render after edits.
+Full stroke fields and constraints are in `grimoire/build/implicit_sdf_modeling.md`.
+
 ## stage4_review/make_comparison_sheet.py
 `stage4_review/make_comparison_sheet.py --reference IMG --render SHOT --out cmp.png [--panel-width N] [--panel-height N] [--gutter N] [--json]`
 Aligns + packages one side-by-side sheet. It does **not** compute an acceptance score — inspect
@@ -254,7 +280,9 @@ are `beauty`, `alpha-silhouette`, `semantic-id`, `depth`, `normal`, and
 Extracts reference-derived evidence: albedo palette, de-lit albedo, roughness estimate, height,
 normal, AO. **Inference, not inverse rendering** — pixels include baked lighting. Exits non-zero
 and refuses to patch the spec when confidence < `--target-threshold` (default 0.7) unless
-`--allow-low-confidence`. Treat sub-threshold as `request-input`/`refine-spec`, not a pass.
+`--allow-low-confidence`. A low-confidence material channel stays unknown; it does not block
+geometry generation from the reference image. Ask for more evidence only when the user requires a
+material result the current image cannot support.
 
 ## _shared/feature_acceptance_policy.py
 Internal helper imported by the orchestrator/validator (`feature_gate_failures`,
