@@ -10,10 +10,13 @@ VALID_SDF_PRIMITIVES = {"sphere", "capsule", "box", "cone", "ellipsoid"}
 VALID_SDF_OPERATIONS = {"smooth-union", "subtract", "intersect"}
 MAX_SDF_PRIMITIVES = 64
 MAX_SDF_OPERATIONS = 128
+MAX_SDF_RESOLUTION = 128
+MAX_SDF_STROKES = 256
 _PRIMITIVE_FIELDS = {"id", "type", "center", "radius", "height", "size", "dimensions", "radii", "transform"}
 _VECTOR_FIELDS = {"center", "size", "radii"}
 _TRANSFORM_FIELDS = {"position", "translation", "rotation", "scale"}
 _OPERATION_FIELDS = {"id", "output", "type", "left", "right", "radius"}
+_STROKE_FIELDS = {"type", "position", "radius", "strength"}
 
 
 def _is_number(value: Any) -> bool:
@@ -128,6 +131,25 @@ def _validate_operation(operation: Any, index: int, known_ids: set[str], errors:
     _validate_finite(operation, label, errors)
 
 
+def _validate_stroke(stroke: Any, index: int, errors: list[str]) -> None:
+    label = f"geometryDescriptor.sdf.strokes[{index}]"
+    if not isinstance(stroke, dict):
+        errors.append(f"{label} must be an object")
+        return
+    for field in stroke:
+        if field not in _STROKE_FIELDS:
+            errors.append(f"{label}.{field} is not supported")
+    if stroke.get("type") not in {"draw", "carve"}:
+        errors.append(f"{label}.type must be one of: carve, draw")
+    _validate_vector(stroke.get("position"), f"{label}.position", errors)
+    _validate_positive(stroke.get("radius"), f"{label}.radius", errors)
+    _validate_positive(stroke.get("strength"), f"{label}.strength", errors)
+    if _is_number(stroke.get("radius")) and _is_number(stroke.get("strength")):
+        if float(stroke["strength"]) > float(stroke["radius"]) * 2.0:
+            errors.append(f"{label}.strength must not exceed twice its radius")
+    _validate_finite(stroke, label, errors)
+
+
 def validate_sdf_descriptor(component_id: str, descriptor: Any, errors: list[str]) -> None:
     """Append schema errors for an opt-in component SDF descriptor."""
     label = f"component {component_id!r} geometryDescriptor.sdf"
@@ -151,11 +173,19 @@ def validate_sdf_descriptor(component_id: str, descriptor: Any, errors: list[str
             errors.append(f"{label}.operations must not contain more than {MAX_SDF_OPERATIONS} entries")
         for index, operation in enumerate(operations):
             _validate_operation(operation, index, ids, errors)
+    strokes = descriptor.get("strokes", [])
+    if not isinstance(strokes, list):
+        errors.append(f"{label}.strokes must be an array")
+    else:
+        if len(strokes) > MAX_SDF_STROKES:
+            errors.append(f"{label}.strokes must not contain more than {MAX_SDF_STROKES} entries")
+        for index, stroke in enumerate(strokes):
+            _validate_stroke(stroke, index, errors)
     resolution = descriptor.get("resolution")
     if not isinstance(resolution, int) or isinstance(resolution, bool) or resolution < 4:
-        errors.append(f"{label}.resolution must be an integer from 4 to 64")
-    elif resolution > 64:
-        errors.append(f"{label}.resolution must not exceed 64")
+        errors.append(f"{label}.resolution must be an integer from 4 to {MAX_SDF_RESOLUTION}")
+    elif resolution > MAX_SDF_RESOLUTION:
+        errors.append(f"{label}.resolution must not exceed {MAX_SDF_RESOLUTION}")
     bounds = descriptor.get("bounds")
     if bounds is not None:
         if not isinstance(bounds, dict):

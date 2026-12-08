@@ -43,6 +43,29 @@ material/PBR evidence decision. A non-applicable conditional gate must be skippe
 `stage1_intake/probe_image.py <image>` — image type, dimensions, aspect ratio, obvious technical
 issues. Metadata only; not a substitute for visual inspection.
 
+## Character-sheet preparation
+This step applies to multi-view character sheets. For a single reference image, skip it and continue
+through assessment, sculpt-spec authoring, and model generation; missing depth, height, normal,
+roughness, AO, and shadow maps do not block the build. When multiple views are supplied, have the AI
+sheet-analysis stage emit normalized `layout.json` with view crops, landmarks, and references to
+available maps. Package its results with:
+
+`python forge/stage1_intake/prepare_character_sheet.py SHEET.png SHEET-sheet-layout.json --out-dir work/character-sheet [--assessment assessment.json]`
+
+The output includes view crops, heuristic silhouette masks, normalized landmark evidence, an aligned
+body-view board, and (when front + side are present) a conservative 32³ visual-hull descriptor for a
+blockout. Crop boxes for front and side should share the same head-top-to-sole span. Review masks
+before using the hull. A front-view anatomy seed contains head-unit ratios; `--assessment` writes a
+separate patched assessment so `new_sculpt_spec.py --assessment work/character-sheet/character-sheet-assessment.json`
+can seed the humanoid template. The tool does not infer depth, height, normals, roughness, AO, or
+shadows from illustration pixels; its manifest records available channels and which should come
+from fitted geometry or later material evidence. Missing channels are unknown and do not stop
+geometry generation. To inspect the conservative blockout mesh:
+
+`python forge/stage3_build/visual_hull.py work/character-sheet/character-visual-hull.json --out work/character-sheet/visual-hull-mesh.json`
+
+Use `--force` to replace existing outputs.
+
 ## stage2_spec/new_pre_spec_assessment.py
 `stage2_spec/new_pre_spec_assessment.py "Name" [--image IMG] [--complexity simple|moderate|complex|ultra-complex] --out assessment.json [--force]`
 Emits a pre-spec assessment + `qualityContract` skeleton. Refine `--complexity` after looking at
@@ -128,6 +151,10 @@ segment counts, and caps implicit-surface sampling grids:
 | ≤ 6,000 | `low` | 16×10 | 10×4 | 24 |
 | ≤ 60,000 | `standard` | 32×20 | 24×8 | 40 |
 | otherwise / absent | `hero` | 64×40 | 48×16 | 64 |
+
+The absolute SDF descriptor limit is 128; the table's tier ceiling takes precedence at build time.
+Use a higher-resolution SDF only when the target's smallest silhouette feature needs it and the
+triangle budget permits the additional surface detail.
 
 `hero` IS the pre-tier constants, so a spec without a budget generates byte-identical output.
 Height segments never drop below 4 and cone height segments are pinned at 1 — the first

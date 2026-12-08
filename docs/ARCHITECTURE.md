@@ -8,6 +8,8 @@ The full mechanism behind img2threejs: how the staged pipeline runs, why it stay
 
 The skill runs a staged sculpting pipeline. Scripts gate each stage; the agent's vision is the only thing that can approve a pass.
 
+For the single-image input contract, useful optional evidence maps, and phased multi-map reconstruction plan, see [IMAGE_RECONSTRUCTION_PIPELINE.md](IMAGE_RECONSTRUCTION_PIPELINE.md).
+
 ```mermaid
 flowchart TD
     A[Reference image] --> B[Probe and suitability gate]
@@ -40,6 +42,13 @@ them. **Geometric gates run before the browser does** — a bald patch or a self
 on points, so a pass is never spent rendering geometry that was already wrong. And **routing can
 refuse**: below a confidence of `0.82` the track resolves to `request-input` rather than guessing
 whether the subject is a weapon or a character.
+
+For turnaround sheets, the AI analysis stage emits normalized layout JSON and any supported
+reference-derived image maps before spec authoring. `prepare_character_sheet.py` packages that evidence as aligned
+crops and silhouette masks, derives front-view
+head-unit proportions for the character template, and can emit the existing visual-hull descriptor
+for a coarse blockout. Painted color is preserved as reference texture evidence; depth/height are not
+invented from flat colors, and scene shadows/AO are left to the fitted geometry and renderer.
 
 ### Material reference hand-off
 
@@ -137,6 +146,7 @@ The net effect: you still get a faithful 3D model from an image, but the expensi
 | `_shared/feature_acceptance_policy.py` | Internal helper enforcing per-feature score thresholds. |
 | `stage1_intake/build_detail_inventory.py` | Slice the reference into zones and scaffold a detail inventory. |
 | `stage1_intake/extract_landmarks.py` | Overlay a landmark grid and scaffold an anatomy block for characters. |
+| `stage1_intake/prepare_character_sheet.py` | Package AI-produced turnaround crops/landmarks into aligned view crops, silhouette masks, and a conservative front/side visual-hull blockout descriptor. |
 | `stage1_intake/solve_camera_pose.py` | Emit a reference-camera block so the render can be camera-matched. |
 | `stage1_intake/delight_albedo.py` | Approximate a neutral albedo from the photo before texture projection. |
 | `stage1_intake/run_vision_adapter.py` | Invoke optional isolated SAM2, MediaPipe, and Depth Anything evidence adapters. |

@@ -744,6 +744,7 @@ type SdfOperation = {
 type SdfDescriptor = {
   readonly primitives: readonly SdfPrimitive[];
   readonly operations?: readonly SdfOperation[];
+  readonly strokes?: readonly { readonly type: 'draw' | 'carve'; readonly position: SdfVector; readonly radius: number; readonly strength: number }[];
   readonly resolution: number;
   readonly bounds?: { readonly min: SdfVector; readonly max: SdfVector };
 };
@@ -850,7 +851,24 @@ function sdfSample(descriptor: SdfDescriptor): SdfFunction {
     nodes.set(operation.id ?? operation.output ?? `operation-${index}`, combined);
     result = combined;
   }
-  return result ?? (() => Infinity);
+  const surface = result ?? (() => Infinity);
+  if (!descriptor.strokes?.length) return surface;
+  // Each stroke applies a smooth, localized displacement to the composed field.
+  // Its Gaussian falloff is truncated at 3 radii to keep the edit local and cheap.
+  return (point) => {
+    let distance = surface(point);
+    for (const stroke of descriptor.strokes ?? []) {
+      const dx = point.x - stroke.position[0];
+      const dy = point.y - stroke.position[1];
+      const dz = point.z - stroke.position[2];
+      const radiusSq = stroke.radius * stroke.radius;
+      const distanceSq = dx * dx + dy * dy + dz * dz;
+      if (distanceSq > 9 * radiusSq) continue;
+      const influence = stroke.strength * Math.exp(-4.5 * distanceSq / radiusSq);
+      distance += stroke.type === 'carve' ? influence : -influence;
+    }
+    return distance;
+  };
 }
 
 function polygonizeSdf(descriptor: SdfDescriptor): THREE.BufferGeometry {
@@ -869,7 +887,9 @@ function polygonizeSdf(descriptor: SdfDescriptor): THREE.BufferGeometry {
   //
   // Normals come from the field GRADIENT, not from face averaging: the gradient is the exact
   // surface normal of the implicit surface, so shading no longer carries the grid's imprint.
-  const resolution = Math.max(4, Math.min(64, Math.floor(descriptor.resolution)));
+  // Keep the runtime guard in sync with sdf_primitives.MAX_SDF_RESOLUTION. The
+  // tier cap below is the normal budget control; this is the absolute safety cap.
+  const resolution = Math.max(4, Math.min(128, Math.floor(descriptor.resolution)));
   const defaultBounds: { readonly min: SdfVector; readonly max: SdfVector } = { min: [-2, -2, -2], max: [2, 2, 2] };
   const bounds = descriptor.bounds ?? defaultBounds;
   const min = new THREE.Vector3(bounds.min[0], bounds.min[1], bounds.min[2]);

@@ -1,0 +1,13 @@
+[package]
+name = "gpu2threejs-preview"
+version = "0.1.0"
+edition = "2021"
+description = "Native desktop preview shell for gpu2threejs model previews"
+license = "Apache-2.0"
+
+[dependencies]
+tao = { version = "0.34", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.53", default-features = false, features = ["os-webview"] }
+url = "2"
+tiny_http = "0.12"
+percent-encoding = "2"

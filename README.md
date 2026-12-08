@@ -63,6 +63,31 @@ xychart-beta
 
 ---
 
+## 🦀 Rust Model Previewer
+
+A small native desktop shell for inspecting generated models and browser previews. It uses the system WebView for the Three.js scene, preserving the model’s actual materials and shaders.
+
+```powershell
+cd tools/rust-preview
+cargo run --release -- path\to\preview.html
+cargo run --release -- path\to\model.glb
+```
+
+Pass an `.html` preview or an `http(s)` URL to open it in a native window. Pass a single-file `.glb` model to open the standalone viewer. The viewer supports drag orbit, zoom, standard front/side/back views, camera reset, material, wireframe, and normal display modes, plus GLB and FBX export. Three.js and both exporters are bundled locally, so viewing and exporting work offline. On Windows, WebView2 Runtime is required.
+
+To preview a model factory generated from an image, run `npm run build:model -- path\to\factory.ts --out-dir work\preview --assets-dir work\maps --open` inside `tools/rust-preview`. Omit `--assets-dir` when no maps were generated. The AI pipeline proceeds with the reference image alone; depth, roughness, height, and shadow maps are optional evidence.
+
+## Character Sheet Fitting
+
+For a multi-view character sheet, the AI analysis pipeline can produce normalized layout JSON, view crops, and supported image maps. Package those optional fitting artifacts for the geometry pipeline:
+
+```powershell
+python forge/stage1_intake/prepare_character_sheet.py sheet.png sheet-sheet-layout.json --out-dir work/character-sheet --assessment assessment.json
+python forge/stage3_build/visual_hull.py work/character-sheet/character-visual-hull.json --out work/character-sheet/blockout-mesh.json
+```
+
+This seeds measured head-unit proportions into the character assessment and exports heuristic silhouettes for a coarse front/side blockout. Skip this optional step when the user supplies one image. The AI workflow continues from that image alone; absent depth or material maps do not block sculpt-spec authoring or model generation. The Rust UI is for model preview and GLB/FBX export. See [`grimoire/scripts.md`](grimoire/scripts.md) for map policy and iteration details.
+
 ## 🗺️ Roadmap (Continuous Improvement)
 
 - [x] `forge/_shared/accel.py` — Unified CUDA / NumPy / Stdlib backend & GPU detection
@@ -186,6 +211,8 @@ It runs under Hermes, Claude Code, Codex, or OpenCode. It is agent-agnostic: whe
 ## How it works
 
 A staged sculpting pipeline turns the reference image into a spec, then generates and vision-reviews one build pass at a time — `blockout → structural → form → material → surface → lighting → interaction → optimization` — self-correcting until every identity-defining feature clears its threshold. Deterministic Python scripts handle validation and gating; model tokens are spent only on visual judgment and code.
+
+**→ Image inputs and the AI reconstruction roadmap: [docs/IMAGE_RECONSTRUCTION_PIPELINE.md](docs/IMAGE_RECONSTRUCTION_PIPELINE.md)**
 
 **→ Full pipeline diagram, gates, self-correction logic, script reference, and the token-efficiency design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 

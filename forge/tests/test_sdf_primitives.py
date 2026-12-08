@@ -48,7 +48,7 @@ class SdfPrimitiveContractTest(unittest.TestCase):
     def test_accepts_implicit_topology_with_maximum_sdf_resolution(self) -> None:
         spec = load_fixture()
         component = spec["componentTree"][0]
-        component["geometryDescriptor"]["sdf"]["resolution"] = 64
+        component["geometryDescriptor"]["sdf"]["resolution"] = 128
         errors, warnings = validate_spec(spec)
 
         self.assertEqual(component["primitive"], "capsule")
@@ -79,9 +79,9 @@ class SdfPrimitiveContractTest(unittest.TestCase):
             (
                 "resolution",
                 ("resolution",),
-                65,
+                129,
                 "geometryDescriptor.sdf.resolution",
-                "must not exceed 64",
+                "must not exceed 128",
             ),
             (
                 "nonfinite radius",
@@ -212,12 +212,15 @@ class SdfPrimitiveContractTest(unittest.TestCase):
                 )
 
     def test_rejects_sdf_descriptor_cardinality_over_limits(self) -> None:
-        cases = (("primitives", 33, 64), ("operations", 129, 128))
+        cases = (("primitives", 33, 64), ("operations", 129, 128), ("strokes", 257, 256))
         for field, multiplier, limit in cases:
             with self.subTest(field=field):
                 spec = load_fixture()
                 sdf = spec["componentTree"][0]["geometryDescriptor"]["sdf"]
-                sdf[field] *= multiplier
+                if field == "strokes":
+                    sdf[field] = [{"type": "draw", "position": [0, 0, 0], "radius": 0.1, "strength": 0.05}] * multiplier
+                else:
+                    sdf[field] *= multiplier
 
                 errors, _warnings = validate_spec(spec)
 
@@ -230,6 +233,37 @@ class SdfPrimitiveContractTest(unittest.TestCase):
                     errors,
                 )
 
+    def test_validates_draw_and_carve_strokes(self) -> None:
+        spec = load_fixture()
+        sdf = spec["componentTree"][0]["geometryDescriptor"]["sdf"]
+        sdf["strokes"] = [
+            {"type": "draw", "position": [0.0, 0.4, 0.0], "radius": 0.22, "strength": 0.08},
+            {"type": "carve", "position": [0.1, 0.2, 0.0], "radius": 0.1, "strength": 0.05},
+        ]
+
+        errors, _warnings = validate_spec(spec)
+
+        self.assertEqual(errors, [])
+        generated = generate(spec, "blockout")
+        self.assertIn('"strokes": [{"type": "draw"', generated)
+        self.assertIn('"type": "carve"', generated)
+
+    def test_rejects_invalid_sculpt_strokes(self) -> None:
+        cases = (
+            ({"type": "smooth", "position": [0, 0, 0], "radius": 0.1, "strength": 0.05}, "type must be one of"),
+            ({"type": "draw", "position": [0, 0], "radius": 0.1, "strength": 0.05}, "position must be"),
+            ({"type": "draw", "position": [0, 0, 0], "radius": 0.1, "strength": 0.3}, "must not exceed twice"),
+            ({"type": "carve", "position": [0, 0, 0], "radius": 0.1, "strength": 0.05, "pressure": 1}, "pressure is not supported"),
+        )
+        for stroke, expected in cases:
+            with self.subTest(expected=expected):
+                spec = load_fixture()
+                spec["componentTree"][0]["geometryDescriptor"]["sdf"]["strokes"] = [stroke]
+
+                errors, _warnings = validate_spec(spec)
+
+                self.assertTrue(any(expected in error for error in errors), errors)
+
     def test_generates_sdf_and_polygonizer_markers(self) -> None:
         spec = load_fixture()
         sdf = spec["componentTree"][0]["geometryDescriptor"]["sdf"]
@@ -237,6 +271,8 @@ class SdfPrimitiveContractTest(unittest.TestCase):
 
         self.assertIn("function sdfCapsule", generated)
         self.assertIn("function smin", generated)
+        self.assertIn("stroke.type === 'carve'", generated)
+        self.assertIn("stroke.strength * Math.exp", generated)
         self.assertIn("function polygonizeSdf", generated)
         polygonizer_start = generated.index("function polygonizeSdf")
         polygonizer_end = generated.index("return geometry;", polygonizer_start)
@@ -266,6 +302,12 @@ class SdfPrimitiveContractTest(unittest.TestCase):
 
         self.assertIn("setFromEuler", generated)
         self.assertIn(".invert()", generated)
+
+    def test_runtime_sdf_resolution_guard_allows_the_validated_high_detail_limit(self) -> None:
+        spec = load_fixture()
+        generated = generate(spec, "blockout")
+
+        self.assertIn("Math.min(128, Math.floor(descriptor.resolution))", generated)
 
 
 
@@ -348,6 +390,19 @@ class ImplicitSurfaceIsSmooth(unittest.TestCase):
         self.assertAlmostEqual(mean, 0.6, delta=0.03)
         spread = max(abs(r - 0.6) for r in radii)
         self.assertLess(spread, 0.06, "surface deviates from the sampled sphere by more than a cell")
+
+    def test_higher_sampling_resolution_reduces_sphere_surface_error(self):
+        coarse = self._mesh({**self.SPHERE, "resolution": 24})
+        fine = self._mesh({**self.SPHERE, "resolution": 96})
+
+        def mean_radius_error(mesh):
+            radii = [
+                math.dist((0.0, 0.0, 0.0), mesh["positions"][i:i + 3])
+                for i in range(0, len(mesh["positions"]), 3)
+            ]
+            return sum(abs(radius - 0.6) for radius in radii) / len(radii)
+
+        self.assertLess(mean_radius_error(fine), mean_radius_error(coarse) * 0.5)
 
     def test_the_surface_encloses_a_positive_volume(self):
         """Winding, which the normals cannot reveal.
